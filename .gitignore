@@ -1,0 +1,43 @@
+# --- Python Virtual Environment ---
+# Never commit your virtual environment
+backend/venv/
+
+# --- Python Cache ---
+__pycache__/
+*.pyc
+
+# --- Node.js Dependencies ---
+# Never commit dependencies, they are installed via package.json
+node_modules/
+frontend/node_modules/
+backend/golden_scaffold/node_modules/
+
+# --- Build Artifacts & Logs ---
+.next/
+frontend/.next/
+backend/golden_scaffold/.next/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# --- Project-Specific Ignores ---
+# The directory where generated websites are stored
+backend/output/
+
+# The local database file (if using SQLite)
+backend/knowledge_base.db
+
+# Environment variables and secrets - NEVER commit these!
+.env
+backend/.env
+# NOTE: It's a best practice to create a .env.example file with placeholder values.
+
+# --- Operating System & IDE Files ---
+# macOS
+.DS_Store
+
+# VSCode
+.vscode/
+
+# JetBrains (PyCharm, WebStorm)
+.idea/
