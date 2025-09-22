@@ -2,6 +2,8 @@
 import asyncio
 
 
+# In backend/app/services/e2e_tester.py
+
 async def run_command_stream(cmd: str, cwd: str):
     """
     Run a shell command asynchronously and capture logs.
@@ -15,11 +17,22 @@ async def run_command_stream(cmd: str, cwd: str):
     )
 
     stdout, stderr = await process.communicate()
-    logs = stdout.decode() + "\n" + stderr.decode()
+    
+    # --- START: NEW LOGGING CODE ---
+    decoded_stdout = stdout.decode()
+    decoded_stderr = stderr.decode()
+    
+    print("--- COMMAND STDOUT ---")
+    print(decoded_stdout)
+    print("--- COMMAND STDERR ---")
+    print(decoded_stderr)
+    print("----------------------")
+    # --- END: NEW LOGGING CODE ---
+
+    logs = decoded_stdout + "\\n" + decoded_stderr
     success = process.returncode == 0
 
     return success, logs
-
 
 async def execute_playwright_tests(output_dir: str):
     """

@@ -202,6 +202,22 @@ def save_incident(signature: str, log: str, prompt: dict, patch_or_action: dict,
     except mysql.connector.Error as err:
         print(f"Failed to save incident to database: {err}")
 
+# Add this function to your knowledge_base.py file
+def get_session_status(session_id: str) -> dict | None:
+    """Fetches the current status and output path for a given session."""
+    try:
+        conn = get_db_connection()
+        # Use dictionary=True to get column names
+        cursor = conn.cursor(dictionary=True)
+        query = "SELECT final_status, final_output_path FROM generation_sessions WHERE session_id = %s"
+        cursor.execute(query, (session_id,))
+        result = cursor.fetchone()
+        cursor.close()
+        conn.close()
+        return result
+    except mysql.connector.Error as err:
+        print(f"Database query for session status failed: {err}")
+        return None
     
 
 def mark_solution_successful(signature: str):

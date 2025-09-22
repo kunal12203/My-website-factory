@@ -2,8 +2,9 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from app.api.endpoints import generate
 import traceback # Import the traceback library
+from app.api.endpoints import generate, planner # Import the new planner
+
 
 app = FastAPI(title="Website Factory API")
 
@@ -34,6 +35,7 @@ app.add_middleware(
 
 # --- Include your API router (Unchanged) ---
 app.include_router(generate.router, prefix="/api")
+app.include_router(planner.router, prefix="/api") # Add the new router
 
 @app.get("/")
 def read_root():

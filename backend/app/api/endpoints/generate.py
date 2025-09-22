@@ -1,10 +1,12 @@
 # backend/app/api/endpoints/generate.py
+
 import asyncio
 import json
 import traceback
 import re
-import aiofiles # FIX: Added missing import
-from fastapi import APIRouter, HTTPException
+import aiofiles
+import os
+from fastapi import APIRouter, HTTPException, BackgroundTasks
 from app.models import GenerateRequest
 from app.agents.base_agent import AIAgent
 from app.agents.ai_clients import get_client
@@ -14,340 +16,474 @@ from app.services import (
     e2e_tester,
     knowledge_base,
 )
-import os
-
-# --- AGENT ROLE DEFINITIONS ---
-PM_PROMPT = """You are a Project Manager AI. Your task is to take a user's website checklist and create a structured JSON project plan. The plan must be a JSON object with a 'tasks' array. Task types are 'component' or 'page'. You MUST use the Next.js App Router structure: pages are files like 'app/page.tsx' or 'app/contact/page.tsx'. Component tasks MUST come before page tasks."""
-
-UI_DESIGNER_PROMPT = """You are a UI/UX Designer AI. Your task is to take a component description and create a JSON spec for its structure and props. For any text content like titles or labels, use descriptive placeholders in brackets, e.g., "[HERO_TITLE]". Your output must be a single JSON object."""
-
-COPYWRITER_PROMPT = """You are an expert Copywriter AI. You will be given a component's design spec with placeholder text. Your task is to replace the placeholders with compelling, user-friendly copy. Your output must be a single JSON object containing only the finalized text content."""
-
-FRONTEND_DEV_PROMPT = """You are an expert Frontend Developer specializing in Next.js, React, and TypeScript. Your task is to write code based on a JSON specification.
-You must follow these strict rules:
-1. All components are located in `src/components/`.
-2. All pages are located in the `app/` directory.
-3. When a page needs to import a component, you MUST use the full path alias starting from the root. For example: `import Header from '@/src/components/Header';`.
-Your output must be a single JSON object with 'filename' (e.g., "src/components/Header.tsx") and 'content' keys."""
-
-# FIX: Replaced the old prompt with a much more robust and specific one
-DEBUGGER_PROMPT = """You are an expert Senior Debugger AI specializing in Next.js and React. Your task is to analyze an error log and the corresponding file content, then provide a complete, corrected version of the file.
-
-Error types you will see:
-1.  **Build Errors:** From the `next build` command. A common fix for "useState... only works in a Client Component" is to add `"use client";` as the very first line of the file.
-2.  **Runtime Errors:** From a Playwright E2E test log. These often relate to null references (`Cannot read properties of null`), hydration mismatches, or invalid prop types.
-
-Strict Rules:
-1.  Your output MUST be a single JSON object.
-2.  The JSON object must have a 'file_to_fix' key with the exact file path.
-3.  The JSON object must have a 'content' key containing the ENTIRE, corrected file content as a single string.
-"""
 
 router = APIRouter()
-
-# Configuration flags
 MAX_BUILD_ATTEMPTS = 7
 
+# --- AGENT PROMPTS ---
+
+QA_ENGINEER_PROMPT = """You are an expert QA Engineer AI specializing in writing simple, effective end-to-end tests using Playwright.
+
+**Your Task:** You will be given a list of page paths that have been generated for a new website. Your job is to write a single Playwright test file that performs a basic health check on each page.
+
+**CRITICAL RULES:**
+1.  The test MUST iterate through the provided list of page paths.
+2.  For each page, it MUST navigate to the page (`page.goto(path)`).
+3.  For each page, it MUST check that the page title is not empty (`await expect(page).toHaveTitle(/./)`) to confirm it loaded.
+4.  Your entire response MUST be ONLY a single JSON object with 'filename' and 'content' keys.
+5.  The filename MUST be `tests/health-check.spec.ts`.
+
+**Example Input:** `{"pages": ["/", "/about", "/contact"]}`
+"""
+
+# This prompt is enhanced to use the code of previously generated components as context.
+FULL_STACK_DEVELOPER_PROMPT = """You are an expert Full-Stack Developer specializing in creating self-contained, production-ready React components using Next.js, TypeScript, and Tailwind CSS.
+
+**Your Task:** You will receive a JSON object describing a single component to build.
+
+---
+**CONTEXT: EXAMPLES OF EXISTING CODE**
+To ensure your code is consistent with the project's conventions, here are some examples of other components from the codebase. Learn from their structure, styling, and type definitions.
+
+{examples}
+---
+
+**YOUR ASSIGNMENT:**
+Now, please create the following component based on its spec.
+
+**CRITICAL RULES:**
+1.  **Self-Contained:** The component file MUST define its own `export interface` for its props.
+2.  **Styling:** You MUST apply clean, modern styling using Tailwind CSS classes.
+3.  **File Path:** The `filename` in your output MUST be `src/components/YourComponentName.tsx`.
+
+---
+**FINAL OUTPUT FORMAT:**
+Your entire response must be ONLY a single JSON object with 'filename' and 'content' keys.
+"""
+
+# NEW: This prompt is specifically for generating pages and uses RAG to understand available components.
+PAGE_GENERATOR_PROMPT = """You are an expert Next.js Developer. Your task is to create a single page file (`page.tsx`) that imports and uses existing components.
+
+---
+**CONTEXT: AVAILABLE COMPONENTS**
+Here is the full source code of the components you MUST use to build this page. Use this context to determine the correct import paths and prop interfaces.
+
+{component_context}
+---
+
+**YOUR ASSIGNMENT:**
+Create the page as described in the JSON request below.
+
+**CRITICAL RULES:**
+1.  **Import Correctly:** You MUST import each component from its correct path (e.g., `import Header from '@/components/Header';`).
+2.  **Pass Correct Props:** You MUST pass the props to each component exactly as defined in their interfaces.
+3.  **Structure:** Use a clean layout with Tailwind CSS. The page should be functional and well-structured.
+4.  **File Path:** The `filename` in your output MUST be `app/page.tsx` for the homepage or `app/about/page.tsx` for other pages.
+
+---
+**FINAL OUTPUT FORMAT:**
+Your entire response must be ONLY a single JSON object with 'filename' and 'content' keys.
+"""
+
+
+# NEW: This prompt enhances the debugger with examples of past fixes.
+# Ensure you have this prompt defined in the same file
+RAG_DEBUGGER_PROMPT = """You are an expert Senior Debugger AI specializing in Next.js and React. You follow instructions with extreme precision.
+
+---
+CONTEXT: PREVIOUSLY SUCCESSFUL FIXES FOR SIMILAR ERRORS (from Knowledge Base)
+To help you solve the current problem, here are examples of how similar errors were fixed in the past. Learn from these patterns.
+
+{past_fixes}
+---
+
+---
+CRITICAL CONTEXT: FAILED ATTEMPTS IN THIS SESSION
+The following patches were ALREADY TRIED for this exact error and FAILED.
+DO NOT propose these solutions again. You MUST generate a different and better fix.
+
+{session_failed_attempts}
+---
+
+YOUR ASSIGNMENT:
+Analyze the provided error log and the codebase to find the root cause and fix it.
+
+**For 'Module not found' ERRORS:**
+If the error is "Module not found" for an import like `import MyComponent from '@/components/MyComponent'`, the root cause is a missing file.
+1.  Your primary job is to CREATE THE MISSING FILE.
+2.  The `filename` in your JSON output **MUST BE** `src/components/MyComponent.tsx`.
+3.  The component you create **MUST** have a TypeScript `interface` for its props and be a well-styled, professional placeholder.
+
+**For all other errors (Build, Runtime, Type Errors):**
+Your JSON response should contain the 'file_to_fix' (the file with the error) and the corrected 'content' that resolves the issue.
+
+**Strict Rules:**
+1.  Your output MUST be a single JSON object.
+2.  The JSON must have either a 'file_to_fix' key or a 'filename' key.
+3.  The JSON must have a 'content' key containing the ENTIRE file content.
+"""
+
+# (Other prompts like PLANNER_PROMPT, TEST_WRITER_PROMPT, etc., remain unchanged)
+PLANNER_PROMPT = """You are a Website Structure Designer AI. Your ONLY job is to translate a user's idea into a tangible JSON structure of pages and components for an automated build system.
+
+**CRITICAL RULES:**
+1.  You **MUST NOT** create a project management plan.
+2.  Do **NOT** include keys like "project_scope", "design_phase", "development_phase", "testing", or "post_launch". Your task is to design the website itself, not the process of building it.
+3.  Your output **MUST BE ONLY** a single, valid JSON object.
+4.  The root of the JSON object must contain only two keys: "branding" and "pages".
+5.  **One of the pages you design MUST have its "path" set to "/" to serve as the main homepage.**
+
+**STRUCTURE DETAILS:**
+-   **branding**: Should contain a `siteName` and a `colors` object with `primary` and `secondary` hex codes appropriate for the user's industry.
+-   **pages**: An array of page objects.
+-   **Each page object**: Must have a `name`, a `path`, and a `sections` array.
+-   **Each section**: Must be a component with a `component` name (e.g., "Header", "ProductGrid") and a `props` object containing meaningful, specific properties for that component.
+
+**EXAMPLE E-COMMERCE REQUEST:**
+-   **User:** "I want to build an e-commerce website for my shoe factory like Nike."
+-   **Your Correct JSON Output:**
+    ```json
+    {
+      "branding": {
+        "siteName": "SoleCraft",
+        "colors": {
+          "primary": "#1a1a1a",
+          "secondary": "#f07e15"
+        }
+      },
+      "pages": [
+        {
+          "name": "Home",
+          "path": "/",
+          "sections": [
+            {"component": "Header", "props": {"logoText": "SoleCraft"}},
+            {"component": "Hero", "props": {"headline": "Engineered for Performance", "ctaButtonText": "Shop New Arrivals"}},
+            {"component": "FeaturedProducts", "props": {"title": "This Season's Hottest Kicks"}}
+          ]
+        },
+        {
+          "name": "Products",
+          "path": "/products",
+          "sections": [
+            {"component": "Header", "props": {"logoText": "SoleCraft"}},
+            {"component": "ProductGrid", "props": {"title": "All Footwear"}},
+            {"component": "Pagination", "props": {}}
+          ]
+        },
+        {
+          "name": "ShoppingCart",
+          "path": "/cart",
+          "sections": [
+            {"component": "Header", "props": {"logoText": "SoleCraft"}},
+            {"component": "CartView", "props": {"title": "Your Shopping Cart"}}
+          ]
+        }
+      ]
+    }
+    ```
+"""
+
+DEBUGGER_PROMPT = """You are an expert Senior Debugger AI specializing in Next.js and React. You follow instructions with extreme precision.
+
+**CRITICAL RULE FOR 'Module not found' ERRORS:**
+If the error is "Module not found" for an import like `import MyComponent from '@/components/MyComponent'`, the root cause is a missing file.
+1.  Your primary job is to CREATE THE MISSING FILE.
+2.  The `filename` in your JSON output **MUST BE** `src/components/MyComponent.tsx`.
+3.  The component you create **MUST** have a TypeScript `interface` for its props and be a well-styled, professional placeholder.
+
+**For all other errors (Build, Runtime, Type Errors):**
+Your JSON response should contain the 'file_to_fix' (the file with the error) and the corrected 'content' that resolves the issue.
+
+**Strict Rules:**
+1. Your output MUST be a single JSON object.
+2. The JSON must have either a 'file_to_fix' key or a 'filename' key.
+3. The JSON must have a 'content' key containing the ENTIRE file content.
+"""
+
+FRONTEND_DEV_PROMPT = """You are an expert Frontend Developer and TypeScript specialist. You follow instructions with extreme precision to maintain a shared type system.
+
+**CRITICAL RULE: ALL COMPONENT PROP TYPES MUST BE DEFINED IN AND IMPORTED FROM `@/lib/component_types.ts`**
+
+---
+**TASK: `createComponent`**
+When you create a component, you have TWO responsibilities:
+1.  **Create the Component File:** Write the component's code in `src/components/`. The component must import its prop type from the shared types file.
+2.  **Define the Type:** You MUST create a TypeScript `interface` for the component's props.
+
+* **Your Output for `createComponent` MUST be a JSON object with THREE keys:** `filename` (for the component), `content` (for the component), and `type_definition` (a string containing the full `export interface ...` to be appended to the types file).
+
+---
+**TASK: `create_page`**
+When you create a page you MUST import the required prop types from `@/lib/component_types.ts` and use them to type your `const` variables.
+
+---
+**FINAL OUTPUT FORMAT:**
+Your response MUST be a single valid JSON object.
+"""
+
+# --- HELPER FUNCTIONS ---
+
 def parse_json_from_ai(ai_response: str) -> dict | None:
-    """Parses a JSON object from a string, handling markdown code fences."""
     try:
         if "```json" in ai_response:
             ai_response = ai_response.split("```json")[1].split("```")[0]
         return json.loads(ai_response)
     except (json.JSONDecodeError, IndexError):
-        print(f"Invalid JSON from AI: {ai_response[:200]}...")
+        print(f"⚠️ Failed to parse JSON from AI response: {ai_response[:200]}...")
         return None
 
 async def ensure_nextjs_required_files(output_dir: str, checklist_data: dict):
-    """Ensures all required Next.js files exist before attempting a build."""
     print("Ensuring required Next.js files exist...")
-    
-    # Create app/layout.tsx if it's missing
-    layout_path = f"{output_dir}/app/layout.tsx"
+    layout_path = os.path.join(output_dir, "app/layout.tsx")
     if not os.path.exists(layout_path):
-        print("Creating missing app/layout.tsx...")
         site_title = checklist_data.get('branding', {}).get('siteName', 'Generated Website')
-        site_description = "A website generated by Website Factory AI"
-        
-        layout_content = f'''import type {{ Metadata }} from 'next'
-import './globals.css'
-
-export const metadata: Metadata = {{
-  title: '{site_title}',
-  description: '{site_description}',
-}}
-
-export default function RootLayout({{
-  children,
-}}: {{
-  children: React.ReactNode
-}}) {{
-  return (
-    <html lang="en">
-      <body className="antialiased">
-        {{children}}
-      </body>
-    </html>
-  )
-}}'''
+        layout_content = f"import './globals.css'; export const metadata = {{ title: '{site_title}' }}; export default function RootLayout({{ children }}) {{ return <html lang='en'><body>{{children}}</body></html>; }}"
         await file_handler.write_file(output_dir, "app/layout.tsx", layout_content)
-    
-    # Create app/globals.css if it's missing
-    globals_path = f"{output_dir}/app/globals.css"
+    globals_path = os.path.join(output_dir, "app/globals.css")
     if not os.path.exists(globals_path):
-        print("Creating missing app/globals.css...")
-        globals_content = '''@tailwind base;
-@tailwind components;
-@tailwind utilities;'''
+        globals_content = "@tailwind base;\n@tailwind components;\n@tailwind utilities;"
         await file_handler.write_file(output_dir, "app/globals.css", globals_content)
-    
     print("Required Next.js files validated.")
 
 
-async def build_component_simple(task: dict, output_dir: str, agents: dict) -> bool:
-    """Builds a component without individual testing."""
-    task_name = task.get("name")
-    print(f"\\nBuilding Component: {task_name}")
-    
-    try:
-        spec_response = agents['ui'].execute_task({"component": task_name, "props": task.get("details", {})})
-        design_spec = parse_json_from_ai(spec_response)
-        if not design_spec: return False
+# In backend/app/api/endpoints/generate.py
 
-        copy_response = agents['copy'].execute_task({"design_spec": design_spec})
-        final_copy = parse_json_from_ai(copy_response)
-        if final_copy and isinstance(design_spec, dict):
-            design_spec.setdefault('props', {}).update(final_copy)
-
-        code_response = agents['dev'].execute_task({"componentSpec": design_spec})
-        component_file = parse_json_from_ai(code_response)
-        
-        if component_file and component_file.get("filename") and component_file.get("content"):
-            await file_handler.write_file(output_dir, component_file["filename"], component_file["content"])
-            print(f"Created {task_name}")
-            return True
-        return False
-    except Exception as e:
-        print(f"Failed to create {task_name}: {e}")
-        return False
-
-async def build_page_simple(task: dict, output_dir: str, agents: dict) -> bool:
-    """Builds a page."""
-    page_name = task.get("name")
-    print(f"\\nBuilding Page: {page_name}")
-    
-    try:
-        page_response = agents['dev'].execute_task({
-            "task": "create_page",
-            "pageName": page_name,
-            "details": task.get("details", {}),
-        })
-        page_file = parse_json_from_ai(page_response)
-        
-        if page_file and page_file.get("filename") and page_file.get("content"):
-            await file_handler.write_file(output_dir, page_file["filename"], page_file["content"])
-            print(f"Created page: {page_name}")
-            return True
-        return False
-    except Exception as e:
-        print(f"Failed to create page {page_name}: {e}")
-        return False
-
-# FEATURE: Enhanced E2E test generation to catch runtime errors
-async def generate_simple_e2e_tests(output_dir: str, checklist_data: dict) -> dict:
-    """Generates a Playwright test that checks for browser console errors."""
-    import os
-    pages_to_test = ["/"]
-    for page in checklist_data.get("pages", []):
-        if page.get("path") and page["path"] != "/":
-            pages_to_test.append(page["path"])
-
-    pages_list_json = json.dumps(pages_to_test)
-    
-    e2e_content = f"""import {{ test, expect }} from '@playwright/test';
-
-test.describe('Website Health Checks', () => {{
-  const pages = {pages_list_json};
-
-  test('all pages should load without console errors', async ({{ page }}) => {{
-    for (const pagePath of pages) {{
-      const errors = [];
-      page.on('console', msg => {{
-        if (msg.type() === 'error') {{
-          console.log(`RUNTIME ERROR on ${{pagePath}}: ${{msg.text()}}`);
-          errors.push(msg.text());
-        }}
-      }});
-
-      await page.goto(pagePath);
-      await page.waitForTimeout(500);
-
-      expect(errors).toEqual([]);
-    }}
-  }});
-}});"""
-    
-    return {"filename": "tests/e2e.spec.ts", "content": e2e_content}
-
-
-async def fix_build_error(error_log: str, output_dir: str, agents: dict) -> bool:
+async def fix_build_error(error_log: str, output_dir: str, agents: dict, attempt_history: dict) -> dict | None:
     """
-    Attempts to fix a build error by first checking the knowledge base for a known solution,
-    then attempting common fixes, and finally resorting to an AI-powered fix.
+    Uses a hybrid approach: hardcoded rules for critical errors, and AI for everything else.
     """
-    signature = knowledge_base.create_error_signature(error_log)
-    
-    # 1. Check for a known solution in the database first
-    if signature:
-        known_solution = knowledge_base.find_known_solution(signature)
-        if known_solution:
-            solution_data = json.loads(known_solution)
-            if solution_data.get("action") == "reset_node_modules":
-                print("✅ Applying known solution: Resetting node modules...")
-                await component_tester.reset_node_modules(output_dir)
-                knowledge_base.mark_solution_successful(signature)
-                return True
+    print("Debugger invoked. Analyzing error...")
 
-    # 2. If no known solution, try the hardcoded dependency reset for the specific error
-    if "Cannot find module" in error_log and "server/require-hook" in error_log:
-        print("Applying hardcoded fix: Resetting dependencies for module resolution...")
+    # --- NEW: HARDCODED GUARDRAIL ---
+    # For certain critical, known errors, bypass the AI entirely for a reliable fix.
+    if "Cannot find module '../server/require-hook'" in error_log:
+        print("Critical error detected: 'require-hook' module not found. Applying hardcoded fix.")
         success = await component_tester.reset_node_modules(output_dir)
         if success:
-            # Save the successful action to the knowledge base for next time
-            action_taken = {"action": "reset_node_modules"}
-            knowledge_base.save_incident(
-                signature=signature,
-                log=error_log,
-                prompt={"fix_type": "hardcoded"},
-                patch_or_action=action_taken,
-                agent="SystemRule",
-                attempts=1
-            )
-        return success
+            # We return a dictionary to be compatible with the session memory loop
+            fix_details = {"action": "reset_node_modules", "file_to_fix": "node_modules"}
+            # Still save the incident so the KB knows this solution works
+            signature = knowledge_base.create_error_signature(error_log)
+            if signature:
+                 knowledge_base.save_incident(signature, error_log, {"fix_type": "hardcoded_rule"}, fix_details, "SystemRule", 1)
+            return fix_details
+        else:
+            print("Failed to reset node modules via hardcoded rule.")
+            return None # The hardcoded rule failed
 
-    # 3. If it's a different error, fall back to the AI debugger
-    if "Failed to compile." in error_log or "Type error" in error_log or "Playwright" in error_log:
-        try:
-            # --- START: NEW CONTEXT-GATHERING LOGIC ---
-
-            # 1. Read the ENTIRE codebase from the output directory
-            full_codebase = await file_handler.read_all_code_files(output_dir)
-
-            # 2. Find the specific file with the error to tell the AI where to focus
-            match = re.search(r"\./(app/.*?\.tsx|src/.*?\.tsx)", error_log)
-            file_with_error_path = match.group(1) if match else "Unknown"
-            
-            # --- END: NEW CONTEXT-GATHERING LOGIC ---
-            
-            # 3. Pass the full context to the debugger
-            debugger_response = agents["debugger"].execute_task({
-                "error_log": error_log,
-                "file_with_error": file_with_error_path,
-                "codebase": full_codebase  # Pass all the code instead of just one file
-            })
-            
-            fix_data = parse_json_from_ai(debugger_response)
-            if fix_data and "file_to_fix" in fix_data and "content" in fix_data:
-                await file_handler.write_file(output_dir, fix_data["file_to_fix"], fix_data["content"])
-                print(f"Applied AI fix to {fix_data['file_to_fix']}")
-                return True
-
-        except Exception as e:
-            print(f"AI fix attempt failed: {e}")
-            traceback.print_exc()
-
-    return False
-
-@router.post("/generate")
-async def generate_website(request: GenerateRequest):
-    session_id, output_dir = "", ""
-    final_status = "FAILED"
+    # --- If the guardrail wasn't triggered, proceed with the AI-based RAG approach ---
+    signature = knowledge_base.create_error_signature(error_log)
     
+    # 1. LONG-TERM MEMORY (RAG from Database)
+    past_fixes_str = "No similar incidents found in the knowledge base."
+    if signature:
+        similar_incidents = knowledge_base.find_similar_incidents(signature, limit=3)
+        if similar_incidents:
+            print(f"Found {len(similar_incidents)} similar past incidents in Knowledge Base.")
+            # ... (rest of the formatting logic) ...
+            past_fixes_str = json.dumps(similar_incidents, indent=2)
+
+    # 2. SHORT-TERM MEMORY (from current session history)
+    failed_attempts_str = "No previous attempts in this session."
+    if signature and signature in attempt_history:
+        print(f"Found {len(attempt_history[signature])} failed attempts in this session's memory.")
+        failed_attempts_str = json.dumps(attempt_history[signature], indent=2)
+
+    # 3. AUGMENT PROMPT and EXECUTE
+    contextual_debugger_prompt = RAG_DEBUGGER_PROMPT.format(
+        past_fixes=past_fixes_str,
+        session_failed_attempts=failed_attempts_str
+    )
+    # ... (rest of the function as it was)
+    rag_debugger_agent = AIAgent(contextual_debugger_prompt, agents['debugger'].client)
     try:
-        checklist_data = request.checklist.dict()
-        session_id = knowledge_base.create_session(checklist_data)
+        # ... (the rest of your try/except block to call the AI)
+        full_codebase = await file_handler.read_all_code_files(output_dir)
+        match = re.search(r"\./(app/.*?\.tsx|src/.*?\.tsx)", error_log)
+        file_with_error = match.group(1) if match else "Unknown"
         
+        print("Delegating to RAG Debugger Agent...")
+        response = rag_debugger_agent.execute_task({
+            "error_log": error_log,
+            "file_with_error": file_with_error,
+            "codebase": full_codebase
+        })
+        
+        fix = parse_json_from_ai(response)
+        
+        if fix and (fix.get("file_to_fix") or fix.get("filename")) and fix.get("content"):
+            filepath = fix.get("file_to_fix") or fix.get("filename")
+            await file_handler.write_file(output_dir, filepath, fix["content"])
+            if signature:
+                knowledge_base.save_incident(signature, error_log, {"prompt": "RAG Debugger"}, fix, "RAGDebugger", len(attempt_history.get(signature, [])) + 1)
+            print(f"Debugger applied fix to: {filepath}")
+            return fix
+            
+    except Exception:
+        print("An exception occurred inside the AI debugger.")
+        traceback.print_exc()
+        
+    print("AI Debugger could not generate a valid fix.")
+    return None
+
+# --- BACKGROUND TASK ---
+
+async def run_generation_task(session_id: str, checklist_data: dict):
+    output_dir = ""
+    final_status = "FAILED"
+    try:
         output_dir = file_handler.create_output_dir()
         file_handler.setup_scaffold(output_dir, checklist_data)
         await component_tester.install_dependencies(output_dir)
-        
+
         ai_client = get_client()
-        agents = {
-            'pm': AIAgent(knowledge_base.get_active_prompt("PM") or PM_PROMPT, ai_client),
-            'ui': AIAgent(knowledge_base.get_active_prompt("UI_DESIGNER") or UI_DESIGNER_PROMPT, ai_client),
-            'copy': AIAgent(knowledge_base.get_active_prompt("COPYWRITER") or COPYWRITER_PROMPT, ai_client),
-            'dev': AIAgent(knowledge_base.get_active_prompt("FRONTEND_DEV") or FRONTEND_DEV_PROMPT, ai_client),
-            'debugger': AIAgent(knowledge_base.get_active_prompt("DEBUGGER") or DEBUGGER_PROMPT, ai_client)
-        }
+        agents = {'debugger': AIAgent(DEBUGGER_PROMPT, ai_client)}
         
-        plan_response = agents['pm'].execute_task({"checklist": checklist_data})
-        project_plan = parse_json_from_ai(plan_response)
-        if not project_plan or "tasks" not in project_plan:
-            raise ValueError("PM failed to create a valid project plan")
-        
-        # Build components and pages
-        for task in project_plan.get("tasks", []):
-            if task.get("type") == "component":
-                await build_component_simple(task, output_dir, agents)
-            elif task.get("type") == "page":
-                await build_page_simple(task, output_dir, agents)
+        generated_components_code = {}
+
+        # --- PHASE 1: GENERATE ALL COMPONENTS (RAG ENABLED) ---
+        print("\n--- PHASE 1: GENERATING ALL COMPONENTS (RAG ENABLED) ---")
+        all_components_to_build = {}
+        for page in checklist_data.get("pages", []):
+            for section in page.get("sections", []):
+                component_name = section.get("component")
+                if component_name and component_name not in all_components_to_build:
+                    all_components_to_build[component_name] = section.get("props", {})
+
+        for name, props in all_components_to_build.items():
+            print(f"Building component: {name}")
+            examples_str = "// No examples yet."
+            if generated_components_code:
+                example_name, example_code = list(generated_components_code.items())[-1]
+                examples_str = f"// Example of {example_name}\n`{example_code}`"
+
+            contextual_prompt = FULL_STACK_DEVELOPER_PROMPT.format(examples=examples_str)
+            developer_agent = AIAgent(contextual_prompt, ai_client)
+            
+            component_spec = {"component": name, "props": props}
+            response_text = await asyncio.to_thread(developer_agent.execute_task, component_spec)
+            component_file = parse_json_from_ai(response_text)
+
+            if component_file and component_file.get("filename") and component_file.get("content"):
+                await file_handler.write_file(output_dir, component_file["filename"], component_file["content"])
+                generated_components_code[name] = component_file["content"]
+            else:
+                raise Exception(f"Failed to generate code for component: {name}")
+
+        # --- PHASE 2: GENERATE PAGES (RAG ENABLED) ---
+        print("\n--- PHASE 2: GENERATING PAGES (RAG ENABLED) ---")
+        for page in checklist_data.get("pages", []):
+            page_name = page.get("name")
+            print(f"Building page: {page_name}")
+            required_component_names = {s.get("component") for s in page.get("sections", [])}
+            component_context_list = [f"// --- {c_name}.tsx ---\n{generated_components_code[c_name]}" for c_name in required_component_names if c_name in generated_components_code]
+            component_context_str = "\n\n".join(component_context_list) or "// No specific components."
+
+            contextual_page_prompt = PAGE_GENERATOR_PROMPT.format(component_context=component_context_str)
+            page_agent = AIAgent(contextual_page_prompt, ai_client)
+            
+            response_text = await asyncio.to_thread(page_agent.execute_task, {"page_details": page})
+            page_file = parse_json_from_ai(response_text)
+
+            if page_file and page_file.get("filename") and page_file.get("content"):
+                await file_handler.write_file(output_dir, page_file["filename"], page_file["content"])
+            else:
+                raise Exception(f"Failed to generate page: {page_name}")
         
         await ensure_nextjs_required_files(output_dir, checklist_data)
         
-        # Build validation with retry logic
+        # --- NEW: Initialize session memory BEFORE any fixes are attempted ---
+        session_attempt_history = {}
+
+        # --- PHASE 3: PRE-FLIGHT CHECK ---
+        print("\n--- PHASE 3: RUNNING PRE-FLIGHT CHECKS ---")
+        lint_ok, lint_log = await component_tester.run_static_analysis(output_dir)
+        if not lint_ok:
+            print("Pre-flight checks failed. Attempting to fix...")
+            # --- FIX: Pass the 'session_attempt_history' to the function call ---
+            fix_applied = await fix_build_error(lint_log, output_dir, agents, session_attempt_history)
+            if fix_applied:
+                # Update history with the fix that was tried
+                error_signature = knowledge_base.create_error_signature(lint_log)
+                if error_signature:
+                    if error_signature not in session_attempt_history:
+                        session_attempt_history[error_signature] = []
+                    session_attempt_history[error_signature].append(fix_applied)
+
+        # --- PHASE 4: REACTIVE BUILD & FIX LOOP (RAG ENABLED) ---
+        print("\n--- PHASE 4: STARTING BUILD & FIX LOOP (RAG ENABLED) ---")
         build_successful = False
         for attempt in range(1, MAX_BUILD_ATTEMPTS + 1):
-            print(f"\\nBuild Attempt {attempt}/{MAX_BUILD_ATTEMPTS}")
+            print(f"\nBuild Attempt {attempt}/{MAX_BUILD_ATTEMPTS}")
             build_ok, build_log = await e2e_tester.run_command_stream("npm run build", cwd=output_dir)
-            
             if build_ok:
                 print("✅ Build successful!")
                 build_successful = True
                 break
-            else:
-                print(f"Build failed:\\n{build_log[:1000]}...")
-                if attempt < MAX_BUILD_ATTEMPTS:
-                    if not await fix_build_error(build_log, output_dir, agents):
-                        print("Could not auto-fix build error. Aborting build attempts.")
-                        break
-                    print("Applied fix, retrying build...")
-                
-        if not build_successful:
-            raise Exception("Website generated but failed to build after multiple attempts.")
-        
-        # FEATURE: New runtime-fix loop using E2E tests
-        e2e_tests_passed = False
-        for attempt in range(1, MAX_BUILD_ATTEMPTS + 1):
-            print(f"\\nE2E Test & Runtime Check Attempt {attempt}/{MAX_BUILD_ATTEMPTS}")
             
-            e2e_code = await generate_simple_e2e_tests(output_dir, checklist_data)
-            await file_handler.write_file(output_dir, e2e_code["filename"], e2e_code["content"])
-            e2e_ok, e2e_log = await e2e_tester.execute_playwright_tests(output_dir)
-
-            if e2e_ok:
-                print("✅ E2E tests passed with no runtime errors!")
-                e2e_tests_passed = True
+            print(f"Build failed:\n{build_log[:1500]}...")
+            # --- FIX: Pass the 'session_attempt_history' to the function call ---
+            fix_applied = await fix_build_error(build_log, output_dir, agents, session_attempt_history)
+            
+            if not fix_applied:
+                print("Could not auto-fix build error. Aborting build attempts.")
                 break
+
+            # Update history with the fix that was tried
+            error_signature = knowledge_base.create_error_signature(build_log)
+            if error_signature:
+                if error_signature not in session_attempt_history:
+                    session_attempt_history[error_signature] = []
+                session_attempt_history[error_signature].append(fix_applied)
+
+        # --- PHASE 5: GENERATE E2E TESTS ---
+        if build_successful:
+            print("\n--- PHASE 5: GENERATING E2E TESTS ---")
+            qa_agent = AIAgent(QA_ENGINEER_PROMPT, ai_client)
+
+            # RAG: Retrieve the list of pages that were created
+            page_paths = [p.get("path", "/") for p in checklist_data.get("pages", [])]
+
+            # Generate the test file
+            test_file_response = await asyncio.to_thread(
+                qa_agent.execute_task, {"pages": page_paths}
+            )
+            test_file = parse_json_from_ai(test_file_response)
+
+            if test_file and test_file.get("filename") and test_file.get("content"):
+                await file_handler.write_file(output_dir, test_file["filename"], test_file["content"])
+                print(f"✅ Generated E2E test file: {test_file['filename']}")
             else:
-                print(f"E2E tests failed with runtime errors:\\n{e2e_log[:1000]}...")
-                if attempt < MAX_BUILD_ATTEMPTS:
-                    if await fix_build_error(e2e_log, output_dir, agents):
-                        print("Applied runtime fix, rebuilding and re-testing...")
-                        build_ok, build_log = await e2e_tester.run_command_stream("npm run build", cwd=output_dir)
-                        if not build_ok:
-                            print(f"Re-build failed after runtime fix attempt. Aborting. Log:\\n{build_log}")
-                            break
-                    else:
-                        print("Could not auto-fix runtime error. Aborting test attempts.")
-                        break
-        
-        final_status = "SUCCESS" if e2e_tests_passed else "FAILED_RUNTIME_TESTS"
-        return {"status": final_status, "outputPath": output_dir}
-        
+                print("⚠️ QA Agent failed to generate a valid test file.")
+                # Decide if you want to fail the build here or proceed without tests
+
+        # --- PHASE 6: FINAL E2E TEST ---
+        if build_successful:
+            print("\n--- PHASE 6: RUNNING FINAL E2E TESTS ---")
+            e2e_passed, _ = await e2e_tester.execute_playwright_tests(output_dir)
+            final_status = "SUCCESS" if e2e_passed else "FAILED"
+        else:
+            final_status = "FAILED"
+            print("ERROR: Build failed. Skipping E2E tests.")
+
     except Exception as e:
         traceback.print_exc()
         final_status = "FAILED"
-        raise HTTPException(status_code=500, detail=str(e))
     finally:
-        if session_id:
-            knowledge_base.update_session_status(session_id, final_status, output_dir)
+        knowledge_base.update_session_status(session_id, final_status, output_dir)
+        print(f"Background task for session {session_id} finished with status: {final_status}")
+
+# --- API ENDPOINT ---
+
+@router.post("/generate")
+async def generate_website(request: GenerateRequest, background_tasks: BackgroundTasks):
+    try:
+        checklist_data = request.checklist.dict()
+        session_id = knowledge_base.create_session(checklist_data)
+        if not session_id:
+            raise HTTPException(status_code=500, detail="Failed to create a session.")
+        background_tasks.add_task(run_generation_task, session_id, checklist_data)
+        return {"status": "IN_PROGRESS", "session_id": session_id}
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))

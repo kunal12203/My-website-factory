@@ -21,6 +21,16 @@ async def run_command_stream(cmd: str, cwd: str):
 
     return success, logs
 
+async def run_static_analysis(output_dir: str):
+    """Runs ESLint and TypeScript type checking as a pre-flight check."""
+    print("🔬 Running pre-flight checks (Lint & Type Check)...")
+    
+    # This command first runs the linter, and if it succeeds, runs the type checker.
+    # The tsc --noEmit flag checks types without creating build files, which is fast.
+    cmd = "npx eslint . && npx tsc --noEmit"
+    
+    return await run_command_stream(cmd, cwd=output_dir)
+
 
 async def install_dependencies(output_dir: str):
     """
